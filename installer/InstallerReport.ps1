@@ -1,4 +1,4 @@
-param(
+﻿param(
 	[ValidateSet("run", "dialog", "submit", "budget")]
 	[string]$Action = "run",
 
@@ -160,10 +160,49 @@ function Get-InstallerReportExcerpt {
 	if ($null -eq $Text) {
 		return ""
 	}
+	if ($MaxChars -lt 1) {
+		return ""
+	}
 	if ($Text.Length -le $MaxChars) {
 		return $Text
 	}
 	return $Text.Substring($Text.Length - $MaxChars)
+}
+
+# Raw excerpt budget for issues/new?body= before EscapeDataString.
+# Encoding can expand ~2-3x; keep the full URL under common browser limits.
+$script:InstallerIssueUrlExcerptMaxChars = 3500
+$script:InstallerIssueUrlMaxChars = 7800
+
+function New-InstallerIssueUrlBody {
+	param(
+		[string]$FailureCode,
+		[string]$FailureMessage,
+		[string]$Excerpt = "",
+		[int]$MaxExcerptChars = 0
+	)
+	if ($MaxExcerptChars -le 0) {
+		$MaxExcerptChars = $script:InstallerIssueUrlExcerptMaxChars
+	}
+	$urlExcerpt = Get-InstallerReportExcerpt -Text $Excerpt -MaxChars $MaxExcerptChars
+	$fence = [string]::new([char]96, 3) # ```
+	$parts = New-Object System.Collections.Generic.List[string]
+	[void]$parts.Add("Install code: $FailureCode")
+	[void]$parts.Add("")
+	[void]$parts.Add("$FailureMessage")
+	[void]$parts.Add("")
+	[void]$parts.Add("autosubmission")
+	if (-not [string]::IsNullOrWhiteSpace($urlExcerpt)) {
+		[void]$parts.Add("")
+		[void]$parts.Add($fence)
+		[void]$parts.Add($urlExcerpt.TrimEnd())
+		[void]$parts.Add($fence)
+	}
+	if (-not [string]::IsNullOrEmpty($Excerpt) -and ($Excerpt.Length -gt $urlExcerpt.Length)) {
+		[void]$parts.Add("")
+		[void]$parts.Add("(Log truncated to the last $MaxExcerptChars characters for the issue form. Full redacted log is on the clipboard if you need more.)")
+	}
+	return ($parts -join "`r`n").TrimEnd()
 }
 
 function Write-InstallerFailureRecord {
@@ -314,6 +353,7 @@ function Get-InstallerIssueReport {
 	}
 	$redacted = ConvertTo-RedactedInstallerText -Text $logText
 	$excerpt = Get-InstallerReportExcerpt -Text $redacted
+	$urlBody = New-InstallerIssueUrlBody -FailureCode $FailureCode -FailureMessage $FailureMessage -Excerpt $excerpt
 	$summary = @"
 Install code: $FailureCode
 
@@ -321,14 +361,43 @@ $FailureMessage
 
 autosubmission
 
-The redacted log is on the clipboard. Paste it below this line.
+Redacted log excerpt is included below. Full redacted log is also on the clipboard if needed.
 
 "@
 	return [pscustomobject]@{
 		Summary = $summary.TrimEnd()
 		Excerpt = $excerpt
+		UrlBody = $urlBody
 		Clipboard = ($summary + "`r`n" + $excerpt).TrimEnd()
 	}
+}
+
+function New-InstallerIssueCreateUrl {
+	param(
+		[string]$FailureCode,
+		[string]$FailureMessage,
+		[string]$Excerpt = ""
+	)
+	$title = [uri]::EscapeDataString("$FailureCode installer failure")
+	$labels = [uri]::EscapeDataString("autosubmission,$FailureCode")
+	$maxExcerpt = $script:InstallerIssueUrlExcerptMaxChars
+	$url = ""
+	while ($true) {
+		$bodyText = New-InstallerIssueUrlBody -FailureCode $FailureCode -FailureMessage $FailureMessage -Excerpt $Excerpt -MaxExcerptChars $maxExcerpt
+		$body = [uri]::EscapeDataString($bodyText)
+		$url = "https://github.com/nvm-windows/nvm/issues/new?title=$title&body=$body&labels=$labels"
+		if ($url.Length -le $script:InstallerIssueUrlMaxChars) {
+			break
+		}
+		if ($maxExcerpt -le 500) {
+			$bodyText = New-InstallerIssueUrlBody -FailureCode $FailureCode -FailureMessage $FailureMessage -Excerpt "" -MaxExcerptChars 0
+			$body = [uri]::EscapeDataString($bodyText)
+			$url = "https://github.com/nvm-windows/nvm/issues/new?title=$title&body=$body&labels=$labels"
+			break
+		}
+		$maxExcerpt = [Math]::Max(500, [int]([Math]::Floor($maxExcerpt * 0.7)))
+	}
+	return $url
 }
 
 function Open-InstallerIssue {
@@ -338,7 +407,11 @@ function Open-InstallerIssue {
 		throw "No installer failure record was found."
 	}
 	$report = Get-InstallerIssueReport -FailureCode $record.Code -FailureMessage $record.Message -LogPath $record.Log
-	Set-Clipboard -Value $report.Clipboard
+	try {
+		Set-Clipboard -Value $report.Clipboard
+	} catch {
+		# Clipboard is optional; issue body already carries a capped excerpt.
+	}
 	$existing = ""
 	try {
 		$query = [uri]::EscapeDataString("repo:nvm-windows/nvm is:issue is:open `"$($record.Code)`" in:body")
@@ -353,10 +426,7 @@ function Open-InstallerIssue {
 		Start-Process $existing | Out-Null
 		return $existing
 	}
-	$title = [uri]::EscapeDataString("$($record.Code) installer failure")
-	$body = [uri]::EscapeDataString($report.Summary)
-	$labels = [uri]::EscapeDataString("autosubmission,$($record.Code)")
-	$url = "https://github.com/nvm-windows/nvm/issues/new?title=$title&body=$body&labels=$labels"
+	$url = New-InstallerIssueCreateUrl -FailureCode $record.Code -FailureMessage $record.Message -Excerpt $report.Excerpt
 	Start-Process $url | Out-Null
 	return $url
 }
