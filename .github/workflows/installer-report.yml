@@ -3,12 +3,17 @@ name: Installer report
 on:
   issues:
     types: [opened]
+  schedule:
+    # Short runs; the job filters for issues at least 30 minutes old.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
 
 permissions:
   issues: write
 
 jobs:
   label-and-dedupe:
+    if: github.event_name == 'issues'
     runs-on: ubuntu-latest
     steps:
       - name: Label autosubmission and comment on the existing install code
@@ -75,3 +80,69 @@ jobs:
               state: "closed",
               state_reason: "duplicate"
             })
+
+  remind-missing-log:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remind autosubmissions that still lack a log
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner
+            const repo = context.repo.repo
+            const reminderMarker = "<!-- nvm-log-reminder -->"
+            const minAgeMs = 30 * 60 * 1000
+            const maxAgeMs = 6 * 60 * 60 * 1000
+            const now = Date.now()
+
+            function hasLogFence(text) {
+              return /```[\s\S]*?\S[\s\S]*?```/.test(text || "")
+            }
+
+            function alreadyReminded(comments) {
+              return comments.some((comment) => (comment.body || "").includes(reminderMarker))
+            }
+
+            const listed = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              labels: "autosubmission",
+              sort: "created",
+              direction: "desc",
+              per_page: 50
+            })
+
+            for (const issue of listed.data) {
+              if (issue.pull_request) continue
+              const body = issue.body || ""
+              if (!body.includes("autosubmission")) continue
+
+              const ageMs = now - Date.parse(issue.created_at)
+              if (ageMs < minAgeMs || ageMs > maxAgeMs) continue
+              if (hasLogFence(body)) continue
+
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: issue.number,
+                per_page: 100
+              })
+              if (alreadyReminded(comments)) continue
+              if (comments.some((comment) => hasLogFence(comment.body || ""))) continue
+
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issue.number,
+                body: [
+                  "Thanks for the autosubmitted installer report. We do not see a setup log in this issue yet.",
+                  "",
+                  "Please paste the redacted installer log from your clipboard into a comment, or edit the issue body to include it. The installer copies that log when you use **Submit Issue**.",
+                  "",
+                  reminderMarker
+                ].join("\n")
+              })
+              core.info(`Reminded #${issue.number}`)
+            }
