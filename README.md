@@ -83,3 +83,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Every commit needs a `Signed-off-by` tra
 ## :pray: Thanks
 
 Thanks to everyone who has submitted issues on and off GitHub, made suggestions, and generally helped make this a better project. Special thanks and the full contributor list is available **[here](THANKS.md)**.
+
+## Credit
+
+NVM for Windows was created by and is still actively maintained by [Corey Butler](https://github.com/coreybutler).
