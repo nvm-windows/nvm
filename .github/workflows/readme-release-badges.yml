@@ -6,6 +6,9 @@ name: Update release docs
 # main requires status checks (DCO / description / dependency-review), so this
 # job cannot push straight to the default branch. It opens a PR and merges once
 # those checks pass. Bot commits are exempt from DCO.
+#
+# The org blocks GITHUB_TOKEN from creating pull requests. Open and merge the
+# release-docs PR with the existing GitHub App token instead.
 on:
   release:
     types: [published, released, prereleased]
@@ -30,6 +33,26 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Check GitHub App secrets
+        env:
+          CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+          PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CLIENT_ID)) { throw "Missing secrets.GH_APP_CLIENT_ID" }
+          if ([string]::IsNullOrWhiteSpace($env:PRIVATE_KEY)) { throw "Missing secrets.GH_APP_PRIVATE_KEY (PEM)." }
+
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: nvm
+          permission-contents: write
+          permission-pull-requests: write
+          permission-metadata: read
+
       - name: Resolve target branch
         id: branch
         env:
@@ -57,7 +80,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ steps.branch.outputs.name }}
-          token: ${{ github.token }}
+          token: ${{ steps.app-token.outputs.token }}
 
       - name: Update README badges
         env:
@@ -75,7 +98,7 @@ jobs:
 
       - name: Commit, open PR, and merge
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BASE_BRANCH: ${{ steps.branch.outputs.name }}
           RUN_ID: ${{ github.run_id }}
           REPO: ${{ github.repository }}
@@ -92,7 +115,7 @@ jobs:
 
           $head = "chore/release-docs-$env:RUN_ID"
           git switch -c $head
-          git commit -m "chore: update release docs (badges + contributors)"
+          git commit --trailer "Co-authored-by: Grok Build <cursoragent@cursor.com>" -m "chore: update release docs (badges + contributors)"
           git push -u origin HEAD
 
           $bodyPath = Join-Path $env:RUNNER_TEMP "release-docs-pr-body.md"
@@ -101,7 +124,7 @@ jobs:
             'Refresh README release badges and THANKS.md contributors from the latest published GitHub releases.'
             ''
             '## Why'
-            "The Update release docs workflow cannot push directly to ``$($env:BASE_BRANCH)`` under the PR required-checks ruleset. Landing via PR lets DCO, description, and dependency-review complete."
+            "The Update release docs workflow cannot push directly to ``$($env:BASE_BRANCH)`` under the PR required-checks ruleset. The org also blocks GITHUB_TOKEN from creating pull requests, so this job opens the PR with the GitHub App token. Landing via PR lets DCO, description, and dependency-review complete."
             ''
             '## Testing'
             '- Workflow regenerated README/THANKS from ``gh release list``'
