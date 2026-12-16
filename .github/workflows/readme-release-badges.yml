@@ -18,11 +18,6 @@ on:
     workflows: ["Release Community Build"]
     types: [completed]
   workflow_dispatch:
-    inputs:
-      prove_pr:
-        description: Open and close a throwaway PR to verify the write token
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -77,57 +72,7 @@ jobs:
           ref: ${{ steps.branch.outputs.name }}
           token: ${{ github.token }}
 
-      - name: Prove write token can open a pull request
-        if: github.event_name == 'workflow_dispatch' && inputs.prove_pr
-        env:
-          GH_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
-          BASE_BRANCH: ${{ steps.branch.outputs.name }}
-          RUN_ID: ${{ github.run_id }}
-          REPO: ${{ github.repository }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          $head = "chore/release-docs-prove-$env:RUN_ID"
-          git switch -c $head
-          $probe = Join-Path (Get-Location) ".github/release-docs-token-probe.txt"
-          Set-Content -LiteralPath $probe -Value "prove $env:RUN_ID" -Encoding utf8
-          git add .github/release-docs-token-probe.txt
-          git -c trailer.ifexists=doNothing commit -m "chore: prove release docs write token"
-          git push -u origin HEAD
-
-          $bodyPath = Join-Path $env:RUNNER_TEMP "release-docs-prove-pr-body.md"
-          @(
-            '## What'
-            'Throwaway pull request that proves Update release docs can open a PR with the write token.'
-            ''
-            '## Why'
-            'GITHUB_TOKEN cannot create pull requests under the org policy, and the build-bot App is not installed on this repository.'
-            ''
-            '## Testing'
-            '- This job opened the PR, then closes it without merging'
-            ''
-            '## Risk'
-            'None. The probe branch is deleted after the PR is closed.'
-          ) | Set-Content -LiteralPath $bodyPath -Encoding utf8
-
-          $prUrl = gh pr create --repo $env:REPO --base $env:BASE_BRANCH --head $head `
-            --title "chore: prove release docs write token" `
-            --body-file $bodyPath
-          if ($LASTEXITCODE -ne 0) {
-            throw "prove_pr: gh pr create failed"
-          }
-          Write-Host "Opened $prUrl"
-
-          $prNumber = gh pr view $prUrl --repo $env:REPO --json number -q .number
-          gh pr close $prNumber --repo $env:REPO --delete-branch --comment "Closing throwaway release-docs token probe."
-          if ($LASTEXITCODE -ne 0) {
-            throw "prove_pr: gh pr close failed for PR #$prNumber"
-          }
-          Write-Host "Closed probe PR #$prNumber"
-
       - name: Update README badges
-        if: github.event_name != 'workflow_dispatch' || inputs.prove_pr != true
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -135,7 +80,6 @@ jobs:
           & .\build\steps\Update-ReadmeReleaseBadges.ps1
 
       - name: Update THANKS.md contributors
-        if: github.event_name != 'workflow_dispatch' || inputs.prove_pr != true
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -143,7 +87,6 @@ jobs:
           & .\build\steps\Update-ThanksContributors.ps1
 
       - name: Commit, open PR, and merge
-        if: github.event_name != 'workflow_dispatch' || inputs.prove_pr != true
         env:
           GH_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
           BASE_BRANCH: ${{ steps.branch.outputs.name }}
