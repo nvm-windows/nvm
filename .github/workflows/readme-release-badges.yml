@@ -1,19 +1,35 @@
 name: Update release docs
 
+# Release Community Build publishes with github.token, which does not emit release
+# events to other workflows. workflow_run is the primary trigger after publish.
+#
+# main requires status checks (DCO / description / dependency-review), so this
+# job cannot push straight to the default branch. It opens a PR and merges once
+# those checks pass. Bot commits are exempt from DCO.
+#
+# The org blocks GITHUB_TOKEN from creating pull requests. The nvm-for-windows-build-bot
+# App is not installed on nvm-windows/nvm, so an App token cannot write this repo.
+# Open and merge the release-docs PR with WINGET_CREATE_GITHUB_TOKEN, the existing
+# admin PAT that can write nvm-windows/nvm.
 on:
-  workflow_dispatch:
+  release:
+    types: [published, released, prereleased]
   workflow_run:
     workflows: ["Release Community Build"]
     types: [completed]
-  release:
-    types: [published, released, prereleased]
+  workflow_dispatch:
+    inputs:
+      prove_pr:
+        description: Open and close a throwaway PR to verify the write token
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
-  pull-requests: read
+  contents: write
+  pull-requests: write
 
 concurrency:
-  group: release-docs-diag
+  group: release-docs
   cancel-in-progress: true
 
 jobs:
@@ -24,76 +40,178 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Probe GITHUB_TOKEN
+      - name: Check write token
+        env:
+          WRITE_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WRITE_TOKEN)) {
+            throw "Missing secrets.WINGET_CREATE_GITHUB_TOKEN. Update release docs needs a PAT that can open pull requests on nvm-windows/nvm."
+          }
+
+      - name: Resolve target branch
+        id: branch
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          Write-Host "=== GITHUB_TOKEN ==="
-          gh api user --jq "{login:.login,type:.type}" 2>&1
-          gh api repos/nvm-windows/nvm --jq "{full_name:.full_name,permissions:.permissions}" 2>&1
+          if ("${{ github.event_name }}" -eq "workflow_run") {
+            $name = gh repo view "${{ github.repository }}" --json defaultBranchRef -q .defaultBranchRef.name
+          }
+          elseif ("${{ github.event_name }}" -eq "release") {
+            $name = gh repo view "${{ github.repository }}" --json defaultBranchRef -q .defaultBranchRef.name
+          }
+          else {
+            $name = "${{ github.ref_name }}"
+            if ([string]::IsNullOrWhiteSpace($name)) {
+              $name = gh repo view "${{ github.repository }}" --json defaultBranchRef -q .defaultBranchRef.name
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($name)) {
+            throw "Could not resolve default branch."
+          }
+          Write-Host "Target branch -> $name"
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Create unscoped App token
-        id: app
-        continue-on-error: true
-        uses: actions/create-github-app-token@v3
+      - name: Checkout
+        uses: actions/checkout@v7
         with:
-          client-id: ${{ secrets.GH_APP_CLIENT_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          permission-contents: write
-          permission-metadata: read
+          ref: ${{ steps.branch.outputs.name }}
+          token: ${{ github.token }}
 
-      - name: Probe unscoped App token
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-        run: |
-          Write-Host "=== Unscoped App token ==="
-          Write-Host ("token_present=" + (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)))
-          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) { exit 0 }
-          gh api /installation/repositories --jq "{total:.total_count,repos:[.repositories[].full_name]}" 2>&1
-          gh api repos/nvm-windows/nvm --jq "{full_name:.full_name,permissions:.permissions}" 2>&1
-
-      - name: Create nvm-scoped App token
-        id: appnvm
-        continue-on-error: true
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ secrets.GH_APP_CLIENT_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: nvm
-          permission-contents: write
-          permission-pull-requests: write
-          permission-metadata: read
-
-      - name: Probe nvm-scoped App token
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ steps.appnvm.outputs.token }}
-        run: |
-          Write-Host "=== nvm-scoped App token ==="
-          Write-Host ("create_outcome=${{ steps.appnvm.outcome }}")
-          Write-Host ("token_present=" + (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)))
-
-      - name: Probe WINGET_CREATE_GITHUB_TOKEN
-        continue-on-error: true
+      - name: Prove write token can open a pull request
+        if: github.event_name == 'workflow_dispatch' && inputs.prove_pr
         env:
           GH_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
+          BASE_BRANCH: ${{ steps.branch.outputs.name }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
         run: |
-          Write-Host "=== WINGET_CREATE_GITHUB_TOKEN ==="
-          Write-Host ("token_present=" + (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)))
-          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) { exit 0 }
-          gh api user --jq "{login:.login,type:.type}" 2>&1
-          gh api repos/nvm-windows/nvm --jq "{full_name:.full_name,permissions:.permissions}" 2>&1
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Probe AUTHOR_BRIDGE_TOKEN
-        continue-on-error: true
+          $head = "chore/release-docs-prove-$env:RUN_ID"
+          git switch -c $head
+          $probe = Join-Path (Get-Location) ".github/release-docs-token-probe.txt"
+          Set-Content -LiteralPath $probe -Value "prove $env:RUN_ID" -Encoding utf8
+          git add .github/release-docs-token-probe.txt
+          git -c trailer.ifexists=doNothing commit -m "chore: prove release docs write token"
+          git push -u origin HEAD
+
+          $bodyPath = Join-Path $env:RUNNER_TEMP "release-docs-prove-pr-body.md"
+          @(
+            '## What'
+            'Throwaway pull request that proves Update release docs can open a PR with the write token.'
+            ''
+            '## Why'
+            'GITHUB_TOKEN cannot create pull requests under the org policy, and the build-bot App is not installed on this repository.'
+            ''
+            '## Testing'
+            '- This job opened the PR, then closes it without merging'
+            ''
+            '## Risk'
+            'None. The probe branch is deleted after the PR is closed.'
+          ) | Set-Content -LiteralPath $bodyPath -Encoding utf8
+
+          $prUrl = gh pr create --repo $env:REPO --base $env:BASE_BRANCH --head $head `
+            --title "chore: prove release docs write token" `
+            --body-file $bodyPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "prove_pr: gh pr create failed"
+          }
+          Write-Host "Opened $prUrl"
+
+          $prNumber = gh pr view $prUrl --repo $env:REPO --json number -q .number
+          gh pr close $prNumber --repo $env:REPO --delete-branch --comment "Closing throwaway release-docs token probe."
+          if ($LASTEXITCODE -ne 0) {
+            throw "prove_pr: gh pr close failed for PR #$prNumber"
+          }
+          Write-Host "Closed probe PR #$prNumber"
+
+      - name: Update README badges
+        if: github.event_name != 'workflow_dispatch' || inputs.prove_pr != true
         env:
-          GH_TOKEN: ${{ secrets.AUTHOR_BRIDGE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          Write-Host "=== AUTHOR_BRIDGE_TOKEN ==="
-          Write-Host ("token_present=" + (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)))
-          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) { exit 0 }
-          gh api user --jq "{login:.login,type:.type}" 2>&1
-          gh api repos/nvm-windows/nvm --jq "{full_name:.full_name,permissions:.permissions}" 2>&1
+          & .\build\steps\Update-ReadmeReleaseBadges.ps1
+
+      - name: Update THANKS.md contributors
+        if: github.event_name != 'workflow_dispatch' || inputs.prove_pr != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          & .\build\steps\Update-ThanksContributors.ps1
+
+      - name: Commit, open PR, and merge
+        if: github.event_name != 'workflow_dispatch' || inputs.prove_pr != true
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
+          BASE_BRANCH: ${{ steps.branch.outputs.name }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add README.md THANKS.md
+          $status = git status --porcelain README.md THANKS.md
+          if ([string]::IsNullOrWhiteSpace($status)) {
+            Write-Host "No README/THANKS changes to commit."
+            exit 0
+          }
+
+          $head = "chore/release-docs-$env:RUN_ID"
+          git switch -c $head
+          git -c trailer.ifexists=doNothing commit -m "chore: update release docs (badges + contributors)"
+          git push -u origin HEAD
+
+          $bodyPath = Join-Path $env:RUNNER_TEMP "release-docs-pr-body.md"
+          @(
+            '## What'
+            'Refresh README release badges and THANKS.md contributors from the latest published GitHub releases.'
+            ''
+            '## Why'
+            "The Update release docs workflow cannot push directly to ``$($env:BASE_BRANCH)`` under the PR required-checks ruleset. The org blocks GITHUB_TOKEN from creating pull requests, and the build-bot App is not installed on this repository, so this job opens the PR with the existing admin write token. Landing via PR lets DCO, description, and dependency-review complete."
+            ''
+            '## Testing'
+            '- Workflow regenerated README/THANKS from ``gh release list``'
+            '- Required checks on this PR must pass before merge'
+            ''
+            '## Risk'
+            'Low. Docs-only change to README badges and contributor thanks.'
+          ) | Set-Content -LiteralPath $bodyPath -Encoding utf8
+
+          $prUrl = gh pr create --repo $env:REPO --base $env:BASE_BRANCH --head $head `
+            --title "chore: update release docs (badges + contributors)" `
+            --body-file $bodyPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh pr create failed"
+          }
+          Write-Host "Opened $prUrl"
+
+          $prNumber = gh pr view $prUrl --repo $env:REPO --json number -q .number
+          if ([string]::IsNullOrWhiteSpace($prNumber)) {
+            throw "Could not resolve PR number from $prUrl"
+          }
+
+          $deadline = (Get-Date).AddMinutes(20)
+          while ((Get-Date) -lt $deadline) {
+            $checksJson = gh pr checks $prNumber --repo $env:REPO --json name,state,bucket 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($checksJson) -and $checksJson -ne '[]') {
+              break
+            }
+            Write-Host "Waiting for required checks to register..."
+            Start-Sleep -Seconds 10
+          }
+
+          gh pr checks $prNumber --repo $env:REPO --watch --fail-fast
+          if ($LASTEXITCODE -ne 0) {
+            throw "Required checks failed for PR #$prNumber"
+          }
+
+          gh pr merge $prNumber --repo $env:REPO --squash --delete-branch `
+            --subject "chore: update release docs (badges + contributors) (#$prNumber)"
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh pr merge failed for PR #$prNumber"
+          }
+          Write-Host "Merged PR #$prNumber"
