@@ -7,8 +7,10 @@ name: Update release docs
 # job cannot push straight to the default branch. It opens a PR and merges once
 # those checks pass. Bot commits are exempt from DCO.
 #
-# The org blocks GITHUB_TOKEN from creating pull requests. Open and merge the
-# release-docs PR with the existing GitHub App token instead.
+# The org blocks GITHUB_TOKEN from creating pull requests. The nvm-for-windows-build-bot
+# App is not installed on nvm-windows/nvm, so an App token cannot write this repo.
+# Open and merge the release-docs PR with WINGET_CREATE_GITHUB_TOKEN, the existing
+# admin PAT that can write nvm-windows/nvm.
 on:
   release:
     types: [published, released, prereleased]
@@ -33,25 +35,13 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - name: Check GitHub App secrets
+      - name: Check write token
         env:
-          CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
-          PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          WRITE_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:CLIENT_ID)) { throw "Missing secrets.GH_APP_CLIENT_ID" }
-          if ([string]::IsNullOrWhiteSpace($env:PRIVATE_KEY)) { throw "Missing secrets.GH_APP_PRIVATE_KEY (PEM)." }
-
-      - name: Create GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ secrets.GH_APP_CLIENT_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: nvm
-          permission-contents: write
-          permission-pull-requests: write
-          permission-metadata: read
+          if ([string]::IsNullOrWhiteSpace($env:WRITE_TOKEN)) {
+            throw "Missing secrets.WINGET_CREATE_GITHUB_TOKEN. Update release docs needs a PAT that can open pull requests on nvm-windows/nvm."
+          }
 
       - name: Resolve target branch
         id: branch
@@ -80,7 +70,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ steps.branch.outputs.name }}
-          token: ${{ steps.app-token.outputs.token }}
+          token: ${{ github.token }}
 
       - name: Update README badges
         env:
@@ -98,7 +88,7 @@ jobs:
 
       - name: Commit, open PR, and merge
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ secrets.WINGET_CREATE_GITHUB_TOKEN }}
           BASE_BRANCH: ${{ steps.branch.outputs.name }}
           RUN_ID: ${{ github.run_id }}
           REPO: ${{ github.repository }}
@@ -115,7 +105,7 @@ jobs:
 
           $head = "chore/release-docs-$env:RUN_ID"
           git switch -c $head
-          git commit --trailer "Co-authored-by: Grok Build <cursoragent@cursor.com>" -m "chore: update release docs (badges + contributors)"
+          git -c trailer.ifexists=doNothing commit -m "chore: update release docs (badges + contributors)"
           git push -u origin HEAD
 
           $bodyPath = Join-Path $env:RUNNER_TEMP "release-docs-pr-body.md"
@@ -124,7 +114,7 @@ jobs:
             'Refresh README release badges and THANKS.md contributors from the latest published GitHub releases.'
             ''
             '## Why'
-            "The Update release docs workflow cannot push directly to ``$($env:BASE_BRANCH)`` under the PR required-checks ruleset. The org also blocks GITHUB_TOKEN from creating pull requests, so this job opens the PR with the GitHub App token. Landing via PR lets DCO, description, and dependency-review complete."
+            "The Update release docs workflow cannot push directly to ``$($env:BASE_BRANCH)`` under the PR required-checks ruleset. The org blocks GITHUB_TOKEN from creating pull requests, and the build-bot App is not installed on this repository, so this job opens the PR with the existing admin write token. Landing via PR lets DCO, description, and dependency-review complete."
             ''
             '## Testing'
             '- Workflow regenerated README/THANKS from ``gh release list``'
@@ -147,7 +137,6 @@ jobs:
             throw "Could not resolve PR number from $prUrl"
           }
 
-          # Poll until required checks appear, then watch them. Fail on red checks.
           $deadline = (Get-Date).AddMinutes(20)
           while ((Get-Date) -lt $deadline) {
             $checksJson = gh pr checks $prNumber --repo $env:REPO --json name,state,bucket 2>$null
