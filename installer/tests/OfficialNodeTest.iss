@@ -46,6 +46,17 @@ var
   LastInstallerFailureCode: String;
   LastInstallerFailureMessage: String;
   LastInstallerFailureLogPath: String;
+  CachedAntivirusLabel: String;
+  SetupProgressReliable: Boolean;
+  HangSampleAvailable: Boolean;
+  HangSampleActive: Boolean;
+  HangSampleHaveLast: Boolean;
+  HangLastCpu: Int64;
+  HangLastIo: Int64;
+  HangFlatMs: Integer;
+  HangLongestFlatMs: Integer;
+  HangRecentCount: Integer;
+  HangRecentActive: Integer;
   DeferOfficialNodeOnV2Upgrade: Boolean;
 
 const
@@ -54,6 +65,7 @@ const
   SYNCHRONIZE = $00100000;
   PROCESS_TERMINATE = $0001;
   PROCESS_QUERY_LIMITED_INFORMATION = $1000;
+  PROCESS_QUERY_INFORMATION = $0400;
   CSIDL_COMMON_APPDATA = $0023;
   InstallLogSliceMaxChars = 49152;
   SC_MANAGER_CONNECT = $0001;

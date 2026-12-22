@@ -228,6 +228,17 @@ var
   LastInstallerFailureCode: String;
   LastInstallerFailureMessage: String;
   LastInstallerFailureLogPath: String;
+  CachedAntivirusLabel: String;
+  SetupProgressReliable: Boolean;
+  HangSampleAvailable: Boolean;
+  HangSampleActive: Boolean;
+  HangSampleHaveLast: Boolean;
+  HangLastCpu: Int64;
+  HangLastIo: Int64;
+  HangFlatMs: Integer;
+  HangLongestFlatMs: Integer;
+  HangRecentCount: Integer;
+  HangRecentActive: Integer;
   DeferOfficialNodeOnV2Upgrade: Boolean;
   SkippedSymlinkLogPath: String;
   SkippedSymlinkLogBuffer: String;
@@ -276,6 +287,7 @@ const
   SyncTaskName = '{#SyncTaskName}';
   TH32CS_SNAPPROCESS = $00000002;
   PROCESS_QUERY_LIMITED_INFORMATION = $1000;
+  PROCESS_QUERY_INFORMATION = $0400;
   INVALID_HANDLE_VALUE = $FFFFFFFF;
   FleetWalkMaxDepth = 16;
   NVM4116EventId = 4116;
@@ -3831,6 +3843,7 @@ procedure RegisterInstalledVersionsInWindowsApps();
 var
   ResultCode: Integer;
 begin
+  BeginNvmSetupProgress;
   if not ExecStep(
     ExpandConstant('{app}\{#Alias}.exe'),
     '--register-installed-versions',
@@ -3842,10 +3855,12 @@ begin
     ResultCode
   ) then
   begin
+    EndNvmSetupProgress;
     Log('Unable to start installed-version registration for Windows Apps.');
     Exit;
   end;
 
+  EndNvmSetupProgress;
   if ResultCode <> 0 then
     Log('Installed-version registration returned exit code ' + IntToStr(ResultCode) + '.');
 end;
@@ -3856,6 +3871,7 @@ var
 begin
   { 2.0.0 upgrades have Node installs and no npm-cli.js script-trust rows.
     reshim.exe swallows signer failures; call nvm directly and keep the exit code. }
+  BeginNvmSetupProgress;
   if not ExecStep(
     ExpandConstant('{app}\{#Alias}.exe'),
     '--sign-installed-versions',
@@ -3867,10 +3883,12 @@ begin
     ResultCode
   ) then
   begin
+    EndNvmSetupProgress;
     AppendInstallLogWarn('SignInstalledVersionScripts: unable to start nvm.exe --sign-installed-versions');
     Exit;
   end;
 
+  EndNvmSetupProgress;
   if ResultCode <> 0 then
     AppendInstallLogWarn('SignInstalledVersionScripts: nvm.exe --sign-installed-versions returned exit code ' + IntToStr(ResultCode));
 end;
@@ -4572,6 +4590,8 @@ begin
   FinalizingPage.Show;
   ResetInstallLog();
   AppendInstallLog('CurStepChanged: ssPostInstall start');
+  CachedAntivirusLabel := QueryInstallerAntivirusLabel;
+  AppendInstallLogPersistent('CurStepChanged: antivirus=' + CachedAntivirusLabel);
   AppendInstallLog('CurStepChanged: app=' + ExpandConstant('{app}'));
   AppendInstallLog('CurStepChanged: install root=' + GetInstallRoot(''));
   AppendInstallLog('CurStepChanged: data root=' + GetDataRoot(''));
