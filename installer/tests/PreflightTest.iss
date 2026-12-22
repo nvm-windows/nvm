@@ -34,6 +34,17 @@ var
   LastInstallerFailureCode: String;
   LastInstallerFailureMessage: String;
   LastInstallerFailureLogPath: String;
+  CachedAntivirusLabel: String;
+  SetupProgressReliable: Boolean;
+  HangSampleAvailable: Boolean;
+  HangSampleActive: Boolean;
+  HangSampleHaveLast: Boolean;
+  HangLastCpu: Int64;
+  HangLastIo: Int64;
+  HangFlatMs: Integer;
+  HangLongestFlatMs: Integer;
+  HangRecentCount: Integer;
+  HangRecentActive: Integer;
 
 const
   WAIT_OBJECT_0 = 0;
@@ -41,6 +52,7 @@ const
   SYNCHRONIZE = $00100000;
   PROCESS_TERMINATE = $0001;
   PROCESS_QUERY_LIMITED_INFORMATION = $1000;
+  PROCESS_QUERY_INFORMATION = $0400;
   CSIDL_COMMON_APPDATA = $0023;
   InstallLogSliceMaxChars = 49152;
   SC_MANAGER_CONNECT = $0001;
@@ -123,10 +135,15 @@ begin
     AssertTrue(AntivirusLooksLikeEnterpriseAgent('CrowdStrike Falcon'), 'crowdstrike agent');
     AssertTrue(not AntivirusLooksLikeEnterpriseAgent('Windows Defender'), 'defender alone');
     AssertTrue(not AntivirusLooksLikeEnterpriseAgent('Not Detected'), 'not detected');
+    AssertTrue(not AntivirusLabelIsConfirmedThirdParty('unavailable'), 'unavailable is not a product');
+    AssertTrue(not AntivirusLabelIsConfirmedThirdParty('Not Detected'), 'not detected is not a product');
+    AssertTrue(AntivirusLabelIsConfirmedThirdParty('SentinelOne'), 'third-party product');
     AssertTrue(ShouldWarnBeforeMigration(100000, 0, 'Windows Defender'), 'file threshold');
     AssertTrue(ShouldWarnBeforeMigration(1, Bytes1GiB, 'Windows Defender'), 'byte threshold');
-    AssertTrue(ShouldWarnBeforeMigration(1, 1, 'SentinelOne'), 'edr threshold');
+    AssertTrue(ShouldWarnBeforeMigration(1, 1, 'SentinelOne'), 'third-party threshold');
     AssertTrue(not ShouldWarnBeforeMigration(10, 10, 'Windows Defender'), 'small defender tree');
+    AssertTrue(not ShouldWarnBeforeMigration(10, 10, 'unavailable'), 'unavailable does not warn');
+    AssertTrue(not ShouldWarnBeforeMigration(10, 10, 'Not Detected'), 'not detected does not warn');
 
     AssertTrue(SameVolumePaths('C:\a', 'C:\b'), 'same volume');
     AssertTrue(not SameVolumePaths('C:\a', 'D:\b'), 'cross volume');
@@ -148,9 +165,35 @@ begin
       RaiseException('could not read setup log');
     AssertTrue(Pos('NVM4105', Contents) > 0, 'setup log contains code');
 
+    Result := True;
+    Log('PreflightTest static checks passed');
+  except
+    SaveStringToFile(Marker, 'FAIL ' + GetExceptionMessage + #13#10, False);
+    Log('PreflightTest failed: ' + GetExceptionMessage);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Marker: String;
+  Started, Elapsed: Cardinal;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  Marker := ExpandConstant('{localappdata}\nvm-preflight-test-result.txt');
+  try
+    SetEnvironmentVariableW('NVM_SETUP_HELPER_HANG', 'antivirus');
+    CachedAntivirusLabel := '';
+    Started := GetTickCount;
+    AssertTrue(QueryInstallerAntivirusLabel = 'unavailable', 'hung antivirus helper is unavailable');
+    Elapsed := GetTickCount - Started;
+    AssertTrue(Elapsed < 6000, 'hung antivirus helper returns inside the detection budget');
+    AssertTrue(not ShouldWarnBeforeMigration(10, 10, CachedAntivirusLabel), 'unavailable helper does not warn');
+    SetEnvironmentVariableW('NVM_SETUP_HELPER_HANG', '');
     SaveStringToFile(Marker, 'PASS' + #13#10, False);
     Log('PreflightTest passed marker=' + Marker);
   except
+    SetEnvironmentVariableW('NVM_SETUP_HELPER_HANG', '');
     SaveStringToFile(Marker, 'FAIL ' + GetExceptionMessage + #13#10, False);
     Log('PreflightTest failed: ' + GetExceptionMessage);
   end;

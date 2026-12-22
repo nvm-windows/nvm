@@ -1,3 +1,17 @@
+type
+  TNvmFileTime = record
+    dwLowDateTime: DWORD;
+    dwHighDateTime: DWORD;
+  end;
+  TNvmIoCounters = record
+    ReadOperationCount: Int64;
+    WriteOperationCount: Int64;
+    OtherOperationCount: Int64;
+    ReadTransferCount: Int64;
+    WriteTransferCount: Int64;
+    OtherTransferCount: Int64;
+  end;
+
 function GetTickCount: Cardinal;
   external 'GetTickCount@kernel32.dll stdcall';
 
@@ -10,14 +24,375 @@ function TerminateProcess(hProcess: THandle; uExitCode: DWORD): BOOL;
 function GetExitCodeProcess(hProcess: THandle; var lpExitCode: DWORD): BOOL;
   external 'GetExitCodeProcess@kernel32.dll stdcall';
 
+function GetProcessTimes(
+  hProcess: THandle;
+  var lpCreationTime, lpExitTime, lpKernelTime, lpUserTime: TNvmFileTime
+): BOOL;
+  external 'GetProcessTimes@kernel32.dll stdcall';
+
+function GetProcessIoCounters(hProcess: THandle; var lpIoCounters: TNvmIoCounters): BOOL;
+  external 'GetProcessIoCounters@kernel32.dll stdcall';
+
+function SetEnvironmentVariableW(lpName, lpValue: String): BOOL;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+function InstallerReportScript: String; forward;
+function GetInstallerReportDirectory: String; forward;
+procedure AppendProgramDataSetupLog(const Message: String); forward;
+
+function QuoteInstallerArg(const Value: String): String;
+begin
+  Result := '"' + Value + '"';
+end;
+
+function InstallerPowerShellPath: String;
+begin
+  Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+end;
+
+function ReadInstallerHelperOutput(const OutputFile: String): String;
+var
+  Contents: AnsiString;
+begin
+  Result := '';
+  if (OutputFile = '') or (not FileExists(OutputFile)) then
+    Exit;
+  if LoadStringFromFile(OutputFile, Contents) then
+    Result := Trim(String(Contents));
+end;
+
+function ReadInstallerHelperField(const OutputText, FieldName: String): String;
+var
+  Lines, Line, Prefix: String;
+  BreakAt: Integer;
+begin
+  Result := '';
+  Prefix := FieldName + '=';
+  Lines := OutputText;
+  while Lines <> '' do
+  begin
+    BreakAt := Pos(#10, Lines);
+    if BreakAt > 0 then
+    begin
+      Line := Copy(Lines, 1, BreakAt - 1);
+      Lines := Copy(Lines, BreakAt + 1, Length(Lines));
+    end
+    else
+    begin
+      Line := Lines;
+      Lines := '';
+    end;
+    StringChangeEx(Line, #13, '', True);
+    if Copy(Line, 1, Length(Prefix)) = Prefix then
+    begin
+      Result := Copy(Line, Length(Prefix) + 1, Length(Line));
+      Exit;
+    end;
+  end;
+end;
+
+procedure KillInstallerHelper(Process: THandle; Pid: Integer);
+var
+  ResultCode: Integer;
+  Helper: THandle;
+begin
+  if Process <> 0 then
+  begin
+    TerminateProcess(Process, 1);
+    WaitForSingleObject(Process, 1000);
+  end;
+  if Pid > 0 then
+  begin
+    Helper := OpenProcess(SYNCHRONIZE or PROCESS_TERMINATE, False, DWORD(Pid));
+    if Helper <> 0 then
+    begin
+      TerminateProcess(Helper, 1);
+      WaitForSingleObject(Helper, 1000);
+      CloseHandle(Helper);
+    end;
+    Exec(ExpandConstant('{cmd}'), '/C taskkill /F /T /PID ' + IntToStr(Pid), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;
+
+function ReadInstallerHelperPid(const PidFile: String): Integer;
+var
+  Text: String;
+begin
+  Result := 0;
+  Text := ReadInstallerHelperOutput(PidFile);
+  if Text <> '' then
+    Result := StrToIntDef(Text, 0);
+end;
+
+function RunTimedInstallerHelper(
+  const ExtraArgs: String;
+  TimeoutSec: Integer;
+  const OutputFile: String
+): Boolean;
+var
+  ScriptPath, CommandLine, PidFile: String;
+  Pid, HelperPid: Integer;
+  Process: THandle;
+  ElapsedMs, SliceMs, WaitMs: Cardinal;
+  WaitRc: DWORD;
+begin
+  Result := False;
+  if OutputFile <> '' then
+    DeleteFile(OutputFile);
+  ScriptPath := InstallerReportScript;
+  if not FileExists(ScriptPath) then
+    Exit;
+  if TimeoutSec < 1 then
+    TimeoutSec := 1;
+  ForceDirectories(GetInstallerReportDirectory);
+  PidFile := AddBackslash(GetInstallerReportDirectory) + 'nvm-setup-helper.pid';
+  DeleteFile(PidFile);
+  CommandLine :=
+    '-NoProfile -ExecutionPolicy Bypass -File ' + QuoteInstallerArg(ScriptPath) +
+    ' ' + ExtraArgs +
+    ' -PidFile ' + QuoteInstallerArg(PidFile);
+  if OutputFile <> '' then
+    CommandLine := CommandLine + ' -OutputFile ' + QuoteInstallerArg(OutputFile);
+  if not Exec(InstallerPowerShellPath, CommandLine, '', SW_HIDE, ewNoWait, Pid) then
+    Exit;
+  if Pid <= 0 then
+    Exit;
+  Process := OpenProcess(SYNCHRONIZE or PROCESS_TERMINATE or PROCESS_QUERY_LIMITED_INFORMATION, False, DWORD(Pid));
+  try
+    ElapsedMs := 0;
+    WaitMs := Cardinal(TimeoutSec) * 1000;
+    while True do
+    begin
+      if Process <> 0 then
+      begin
+        SliceMs := 200;
+        if (WaitMs - ElapsedMs) < SliceMs then
+          SliceMs := WaitMs - ElapsedMs;
+        if SliceMs < 1 then
+          SliceMs := 1;
+        WaitRc := WaitForSingleObject(Process, SliceMs);
+        if WaitRc = WAIT_OBJECT_0 then
+        begin
+          Result := FileExists(OutputFile) or (OutputFile = '');
+          Exit;
+        end;
+        ElapsedMs := ElapsedMs + SliceMs;
+      end
+      else
+      begin
+        Sleep(200);
+        ElapsedMs := ElapsedMs + 200;
+        if FileExists(OutputFile) then
+        begin
+          Result := True;
+          Exit;
+        end;
+      end;
+      try
+        WizardForm.Refresh;
+      except
+      end;
+      if ElapsedMs >= WaitMs then
+      begin
+        HelperPid := ReadInstallerHelperPid(PidFile);
+        KillInstallerHelper(Process, Pid);
+        if (HelperPid > 0) and (HelperPid <> Pid) then
+          KillInstallerHelper(0, HelperPid);
+        Exit;
+      end;
+    end;
+  finally
+    if Process <> 0 then
+      CloseHandle(Process);
+  end;
+end;
+
+function QueryInstallerAntivirusLabel: String;
+var
+  OutputFile, Args: String;
+begin
+  Result := 'unavailable';
+  OutputFile := AddBackslash(GetInstallerReportDirectory) + 'nvm-setup-antivirus.txt';
+  ForceDirectories(GetInstallerReportDirectory);
+  Args := '-Action antivirus -ReportDirectory ' + QuoteInstallerArg(GetInstallerReportDirectory);
+  if not RunTimedInstallerHelper(Args, 3, OutputFile) then
+  begin
+    AppendProgramDataSetupLog('antivirus=unavailable');
+    Exit;
+  end;
+  Result := ReadInstallerHelperOutput(OutputFile);
+  if Result = '' then
+    Result := 'unavailable';
+end;
+
+function GetInstallerSetupProgressPath: String;
+begin
+  Result := AddBackslash(GetInstallerReportDirectory) + 'nvm-setup-progress.txt';
+end;
+
+function ClearInstallerSetupProgress: Boolean;
+var
+  OutputFile, Args: String;
+begin
+  Result := False;
+  OutputFile := AddBackslash(GetInstallerReportDirectory) + 'nvm-setup-clearprogress.txt';
+  ForceDirectories(GetInstallerReportDirectory);
+  Args := '-Action clearprogress -ReportDirectory ' + QuoteInstallerArg(GetInstallerReportDirectory);
+  Result := RunTimedInstallerHelper(Args, 2, OutputFile);
+  if not Result then
+    AppendProgramDataSetupLog('progress delete unavailable');
+end;
+
+procedure BeginNvmSetupProgress;
+begin
+  SetupProgressReliable := ClearInstallerSetupProgress;
+  SetEnvironmentVariableW('NVM_SETUP_PROGRESS', GetInstallerSetupProgressPath);
+end;
+
+procedure EndNvmSetupProgress;
+begin
+  SetEnvironmentVariableW('NVM_SETUP_PROGRESS', '');
+end;
+
+function FileTimeToInt64(const Value: TNvmFileTime): Int64;
+begin
+  Result := Value.dwHighDateTime;
+  Result := (Result shl 32) + Value.dwLowDateTime;
+end;
+
+procedure ResetHangSample;
+begin
+  HangSampleAvailable := False;
+  HangSampleActive := False;
+  HangSampleHaveLast := False;
+  HangLastCpu := 0;
+  HangLastIo := 0;
+  HangFlatMs := 0;
+  HangLongestFlatMs := 0;
+  HangRecentCount := 0;
+  HangRecentActive := 0;
+end;
+
+procedure UpdateHangSample(Process: THandle);
+var
+  CreateTime, ExitTime, KernelTime, UserTime: TNvmFileTime;
+  Io: TNvmIoCounters;
+  Cpu, Bytes: Int64;
+  Active, IoOk: Boolean;
+begin
+  if Process = 0 then
+  begin
+    HangSampleAvailable := False;
+    Exit;
+  end;
+  if not GetProcessTimes(Process, CreateTime, ExitTime, KernelTime, UserTime) then
+  begin
+    HangSampleAvailable := False;
+    Exit;
+  end;
+  Cpu := FileTimeToInt64(KernelTime) + FileTimeToInt64(UserTime);
+  Bytes := 0;
+  IoOk := GetProcessIoCounters(Process, Io);
+  if IoOk then
+    Bytes := Io.ReadTransferCount + Io.WriteTransferCount + Io.OtherTransferCount;
+  HangSampleAvailable := True;
+  Active := True;
+  if HangSampleHaveLast then
+    Active := (Cpu > HangLastCpu) or (IoOk and (Bytes > HangLastIo));
+  HangLastCpu := Cpu;
+  HangLastIo := Bytes;
+  HangSampleHaveLast := True;
+  HangSampleActive := Active;
+  if Active then
+    HangFlatMs := 0
+  else
+  begin
+    HangFlatMs := HangFlatMs + 2000;
+    if HangFlatMs > HangLongestFlatMs then
+      HangLongestFlatMs := HangFlatMs;
+  end;
+  if HangRecentCount < 15 then
+  begin
+    HangRecentCount := HangRecentCount + 1;
+    if Active then
+      HangRecentActive := HangRecentActive or (1 shl (HangRecentCount - 1));
+  end
+  else
+  begin
+    HangRecentActive := HangRecentActive shr 1;
+    if Active then
+      HangRecentActive := HangRecentActive or (1 shl 14);
+  end;
+end;
+
+function HangLast30Flat: Boolean;
+begin
+  Result := (HangRecentCount > 0) and (HangRecentActive = 0);
+end;
+
+function BuildNvm4107FailureMessage(const BaseMessage, FileName: String; Pid: Integer): String;
+var
+  OutputFile, Args, OutputText, FailureText: String;
+  SampleAvailable, SampleActive, Last30, Reliable: Integer;
+begin
+  Result := BaseMessage;
+  OutputFile := AddBackslash(GetInstallerReportDirectory) + 'nvm-setup-snapshot.txt';
+  SampleAvailable := Integer(HangSampleAvailable);
+  SampleActive := Integer(HangSampleActive);
+  Last30 := Integer(HangLast30Flat);
+  Reliable := Integer(SetupProgressReliable);
+  Args :=
+    '-Action snapshot' +
+    ' -ReportDirectory ' + QuoteInstallerArg(GetInstallerReportDirectory) +
+    ' -ProgressPath ' + QuoteInstallerArg(GetInstallerSetupProgressPath) +
+    ' -TargetPid ' + IntToStr(Pid) +
+    ' -IgnorePid ' + IntToStr(Pid) +
+    ' -NvmExePath ' + QuoteInstallerArg(FileName) +
+    ' -AntivirusLabel ' + QuoteInstallerArg(CachedAntivirusLabel) +
+    ' -BaseMessage ' + QuoteInstallerArg(BaseMessage) +
+    ' -SampleAvailable ' + IntToStr(SampleAvailable) +
+    ' -SampleActive ' + IntToStr(SampleActive) +
+    ' -LongestFlatSec ' + IntToStr(HangLongestFlatMs div 1000) +
+    ' -Last30Flat ' + IntToStr(Last30) +
+    ' -ProgressReliable ' + IntToStr(Reliable);
+  if not RunTimedInstallerHelper(Args, 5, OutputFile) then
+  begin
+    AppendProgramDataSetupLog('snapshot incomplete');
+    Result := BaseMessage + ' snapshot incomplete.';
+    if CachedAntivirusLabel = 'unavailable' then
+      Result := Result + ' The installed security product list could not be read.'
+    else if (CachedAntivirusLabel <> '') and (CachedAntivirusLabel <> 'Not Detected') then
+      Result := Result + ' ' + CachedAntivirusLabel + ' is installed.';
+    Result := Result + ' Security software can hold nvm.exe or node.exe. If policy allows, exclude the NVM data folders. Do not disable enterprise agents.';
+    Exit;
+  end;
+  OutputText := ReadInstallerHelperOutput(OutputFile);
+  FailureText := ReadInstallerHelperField(OutputText, 'failure');
+  if FailureText <> '' then
+    Result := FailureText
+  else
+  begin
+    AppendProgramDataSetupLog('snapshot incomplete');
+    Result := BaseMessage + ' snapshot incomplete.';
+  end;
+end;
+
 function SHGetFolderPathWReport(hwnd: HWND; csidl: Integer; hToken: THandle; dwFlags: DWORD; pszPath: String): Integer;
   external 'SHGetFolderPathW@shell32.dll stdcall';
 
 function InstallerReportScript: String;
 begin
   Result := ExpandConstant('{tmp}\InstallerReport.ps1');
-  if not FileExists(Result) then
+  if FileExists(Result) then
+    Exit;
+  Result := AddBackslash(ExtractFileDir(ExpandConstant('{srcexe}'))) + 'InstallerReport.ps1';
+  if FileExists(Result) then
+    Exit;
+  try
     Result := ExpandConstant('{app}\utils\InstallerReport.ps1');
+  except
+    Result := '';
+  end;
 end;
 
 function GetInstallerReportDirectory: String;
@@ -234,6 +609,8 @@ begin
   SoftWarnMs := 0;
   if ExecStepSoftWarnSec > 0 then
     SoftWarnMs := Cardinal(ExecStepSoftWarnSec) * 1000;
+  if Code = 'NVM4107' then
+    ResetHangSample;
 
   if not Exec(FileName, Params, '', SW_HIDE, ewNoWait, Pid) then
   begin
@@ -247,7 +624,7 @@ begin
   end;
 
   Process := OpenProcess(
-    SYNCHRONIZE or PROCESS_TERMINATE or PROCESS_QUERY_LIMITED_INFORMATION,
+    SYNCHRONIZE or PROCESS_TERMINATE or PROCESS_QUERY_INFORMATION or PROCESS_QUERY_LIMITED_INFORMATION,
     False,
     DWORD(Pid)
   );
@@ -304,6 +681,8 @@ begin
       end;
 
       ElapsedMs := ElapsedMs + SliceMs;
+      if Code = 'NVM4107' then
+        UpdateHangSample(Process);
       if (not SoftWarned) and (SoftWarnMs > 0) and (ElapsedMs >= SoftWarnMs) then
       begin
         SoftWarned := True;
@@ -317,6 +696,11 @@ begin
 
       if ElapsedMs >= WaitMs then
       begin
+        Msg := Message;
+        if Msg = '' then
+          Msg := 'The setup step exceeded its time limit.';
+        if Code = 'NVM4107' then
+          Msg := BuildNvm4107FailureMessage(Msg, FileName, Pid);
         if Process <> 0 then
         begin
           TerminateProcess(Process, 1);
@@ -324,9 +708,6 @@ begin
         end;
         ResultCode := 1460;
         InstallerHardFailed := True;
-        Msg := Message;
-        if Msg = '' then
-          Msg := 'The setup step exceeded its time limit.';
         WriteInstallerFailureRecord(Code, Msg);
         Exit;
       end;

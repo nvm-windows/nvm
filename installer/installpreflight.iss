@@ -61,24 +61,56 @@ begin
     Result := Existing + ', ' + LabelName;
 end;
 
+function AntivirusTokenIsBenign(const Token: String): Boolean;
+var
+  Lower: String;
+begin
+  Lower := LowerCase(Trim(Token));
+  Result :=
+    (Lower = '') or
+    (Lower = 'not detected') or
+    (Lower = 'unavailable') or
+    (Lower = 'windows defender') or
+    (Lower = 'microsoft defender') or
+    (Lower = 'microsoft defender antivirus') or
+    (Lower = 'defender');
+end;
+
+function AntivirusLabelIsConfirmedThirdParty(const LabelText: String): Boolean;
+var
+  Rest, Token: String;
+  Comma: Integer;
+begin
+  Result := False;
+  Rest := Trim(LabelText);
+  while Rest <> '' do
+  begin
+    Comma := Pos(',', Rest);
+    if Comma > 0 then
+    begin
+      Token := Trim(Copy(Rest, 1, Comma - 1));
+      Rest := Trim(Copy(Rest, Comma + 1, Length(Rest)));
+    end
+    else
+    begin
+      Token := Rest;
+      Rest := '';
+    end;
+    if not AntivirusTokenIsBenign(Token) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
 function DetectInstallerAntivirusLabel: String;
 begin
-  Result := '';
-  if ServiceIsRunning('WinDefend') or
-     RegKeyExists(HKLM, 'SOFTWARE\Microsoft\Windows Defender') then
-    Result := AppendUniqueLabel(Result, 'Windows Defender');
-  if ServiceIsRunning('ArcticWolfAgent') then
-    Result := AppendUniqueLabel(Result, 'Arctic Wolf Agent');
-  if ServiceIsRunning('CSFalconService') then
-    Result := AppendUniqueLabel(Result, 'CrowdStrike Falcon');
-  if ServiceIsRunning('SentinelAgent') then
-    Result := AppendUniqueLabel(Result, 'SentinelOne');
-  if ServiceIsRunning('CylanceSvc') then
-    Result := AppendUniqueLabel(Result, 'Cylance');
-  if ServiceIsRunning('CarbonBlack') or ServiceIsRunning('CBDefense') then
-    Result := AppendUniqueLabel(Result, 'Carbon Black');
-  if Result = '' then
-    Result := 'Not Detected';
+  if Trim(CachedAntivirusLabel) = '' then
+    CachedAntivirusLabel := QueryInstallerAntivirusLabel;
+  Result := CachedAntivirusLabel;
+  if Trim(Result) = '' then
+    Result := 'unavailable';
 end;
 
 function AntivirusLooksLikeEnterpriseAgent(const LabelText: String): Boolean;
@@ -222,5 +254,5 @@ begin
   Result :=
     (FileCount >= MigrationWarnMinFiles) or
     (Bytes >= MigrationWarnMinBytes) or
-    AntivirusLooksLikeEnterpriseAgent(AntivirusLabel);
+    AntivirusLabelIsConfirmedThirdParty(AntivirusLabel);
 end;
